@@ -1,0 +1,29 @@
+# corKafkaBridge
+
+The **Kafka bridge** for [coraine](https://github.com/SEAMWARE/coraine): a `kafka.so` that delivers
+notifications to Kafka topics, through [librdkafka](https://github.com/confluentinc/librdkafka) - its
+one dependency (`librdkafka-dev` to build). A broker started without `--bridges kafka` never maps it.
+
+What a Subscription says, and what the message looks like, is coraine's documentation:
+[The Kafka bridge](https://github.com/SEAMWARE/coraine/blob/main/doc/kafka-bridge.md).
+
+## What the plugin does
+
+- It claims the notification scheme `kafka` and implements `BridgeDriver.notifyMessage` (bridge ABI 18):
+  the endpoint's uri, the notification, its key and headers, and the endpoint's `notifierInfo`.
+- One producer per list of servers and settings, kept: connections are reused. One idle for more than
+  10 minutes is closed when another is made.
+- A message is sent when every in-sync replica has it (`acks=all`, idempotent producer). One that is not
+  within 10 seconds failed, with the reason in the broker's log.
+- Notifications only: it has no Channels (a topic read into entities).
+
+## Build
+
+    make install                      # into /opt/seamware/plugins/bridge
+    make RDKAFKA_DIR=<dir> install    # with a librdkafka elsewhere (its include/ and lib/)
+
+The cor libraries are read from the directory beside this one (`COR_LIBS`). Without librdkafka's headers
+nothing is built, and the makefile says so.
+
+Its functional tests are coraine's: `subscription_notify_kafka` (NGSI-LD) and corNgsiV2's
+`v2_notification_kafka`, both against librdkafka's own mock cluster.
