@@ -14,8 +14,9 @@ What a Subscription says, and what the message looks like, is coraine's document
 - One producer per list of servers and settings, kept: connections are reused. One idle for more than
   10 minutes is closed when another is made.
 - A message is sent when every in-sync replica has it (`acks=all`, idempotent producer).
-- A producer that has delivered rides out an outage: it tries again for 10 seconds. One that never has fails as
-  soon as every server has been tried - not there, or refusing the credentials or the certificate. The reason
+- A producer that has delivered rides out an outage: it tries again for 10 seconds. One that never has fails
+  after about a second when no server of the list can be used - not there, or refusing the credentials or the
+  certificate (after 10 seconds with an older librdkafka, as Ubuntu 24.04's 2.3.0). The reason
   is in the broker's log, and the next notification starts with a new producer.
 - Notifications only: it has no Channels (a topic read into entities).
 
