@@ -68,7 +68,7 @@ typedef struct Settings
 // Producer - a librdkafka producer and the thread that serves its delivery reports
 //
 // One that has delivered rides out an outage: its messages are tried again until message.timeout.ms. One that never
-// has fails its messages when no server of its list can be used (down, see onError) - about a second, so a server that is
+// has fails its messages when no server of its list can be used (down, see onStats) - about a second, so a server that is
 // not there, or refuses the credentials, does not hold up the other notifications for long. A producer that failed is
 // dropped: the next notification makes a new one.
 //
@@ -80,8 +80,7 @@ typedef struct Producer
   pthread_t         thread;
   bool              stop;     // atomic
   bool              delivered; // atomic: a message of it has been acknowledged
-  int               servers;  // how many the list has
-  long long         downSince; // ms: when all of them were down for the first time (onError only)
+  long long         downSince; // ms: when all servers were down for the first time (onStats only)
   bool              down;     // atomic: every server tried, none usable
   bool              dropped;  // out of the list: the last user closes it (producerMutex)
   char              error[256]; // librdkafka's last error but "all brokers down" (producerMutex)
@@ -149,14 +148,9 @@ static void onLog(const rd_kafka_t* rk, int level, const char* facility, const c
 
 // -----------------------------------------------------------------------------
 //
-// onError - the state of the connections, on the producer's thread. Why a server is not usable (no connection, the
-// credentials or the certificate refused) comes first, one error per server; then, that all of them are down - never while
-// one of them is connecting, and again after each new attempt.
-//
-// "All" are those librdkafka knows of so far: it takes the servers of the list one by one, and the first ones may have
-// failed before it has the last ("1/1 brokers are down"). And a host may have more addresses than the one just tried: the
-// next attempts take the others. So the producer is down when ALL of the list are, and still are half a second later.
-// (An older librdkafka - 2.3.0 - says it once only: the message is then tried until message.timeout.ms.)
+// onError - why a server is not usable: no connection, the credentials or the certificate refused. That all of them are
+// down (RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN) is not a reason, and not taken as the news that they are either: how often it is
+// said depends on the version - 2.3.0 once, 2.13.0 after each attempt, 2.16.0 once or thousands of times a second. See onStats.
 //
 static void onError(rd_kafka_t* rk, int err, const char* reason, void* opaque)
 {
@@ -165,28 +159,95 @@ static void onError(rd_kafka_t* rk, int err, const char* reason, void* opaque)
   (void) rk;
 
   if (err == RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN)
-  {
-    int             known = 0;
-    struct timespec now;
-
-    if ((sscanf(reason, "%*d/%d", &known) != 1) || (known < pP->servers))
-      return;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-
-    long long nowMs = now.tv_sec * 1000LL + now.tv_nsec / 1000000;
-
-    if (pP->downSince == 0)
-      pP->downSince = nowMs;
-    else if (nowMs - pP->downSince >= 500)
-      __atomic_store_n(&pP->down, true, __ATOMIC_RELEASE);
-
     return;
-  }
 
   pthread_mutex_lock(&producerMutex);
   snprintf(pP->error, sizeof(pP->error), "%s", reason);
   pthread_mutex_unlock(&producerMutex);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// serversDown - is every server down? From librdkafka's statistics: a server is down when it has been tried at least
+// 'attempts' times and is waiting for its next attempt. One that is connecting, or in the handshake, may still be usable
+//
+static bool serversDown(CorNode* brokersP, int attempts)
+{
+  int servers = 0;
+
+  if ((brokersP == NULL) || (brokersP->type != CorObject))
+    return false;
+
+  for (CorNode* serverP = brokersP->value.head; serverP != NULL; serverP = serverP->next)
+  {
+    CorNode* sourceP   = corTreeLookup(serverP, "source");
+    CorNode* stateP    = corTreeLookup(serverP, "state");
+    CorNode* connectsP = corTreeLookup(serverP, "connects");
+
+    if ((sourceP == NULL) || (sourceP->type != CorString) || (stateP == NULL) || (stateP->type != CorString) || (connectsP == NULL) || (connectsP->type != CorInt))
+      return false;
+
+    if ((strcmp(sourceP->value.s, "configured") != 0) && (strcmp(sourceP->value.s, "learned") != 0))
+      continue;                                       // librdkafka's own: "internal", "logical"
+
+    if (connectsP->value.i < attempts)
+      return false;
+
+    if ((strcmp(stateP->value.s, "DOWN") != 0) && (strcmp(stateP->value.s, "INIT") != 0) && (strcmp(stateP->value.s, "TRY_CONNECT") != 0))
+      return false;
+
+    ++servers;
+  }
+
+  return servers > 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// onStats - librdkafka's statistics, four times a second, on the producer's thread: whether the producer is down
+//
+// Down is: every server tried and failed, and half a second later still - after another attempt, as a host may have more
+// addresses than the one just tried, and the next attempt takes the next one. Of no interest once a message is delivered.
+//
+static int onStats(rd_kafka_t* rk, char* json, size_t jsonLen, void* opaque)
+{
+  Producer* pP = (Producer*) opaque;
+
+  (void) rk;
+  (void) jsonLen;
+
+  if (__atomic_load_n(&pP->delivered, __ATOMIC_ACQUIRE) || __atomic_load_n(&pP->down, __ATOMIC_ACQUIRE))
+    return 0;
+
+  CorAlloc        ka;
+  CorJson         cj;
+  char            buf[8192];
+  struct timespec now;
+
+  corAllocBufferInit(&ka, buf, sizeof(buf), 8192, NULL, "kafka statistics");
+  corJsonCreate(&cj, &ka);
+
+  CorNode* statsP   = corJsonParse(&cj, json);        // the parser writes in its input: ours until we return
+  CorNode* brokersP = (statsP != NULL) ? corTreeLookup(statsP, "brokers") : NULL;
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  long long nowMs = now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+
+  if (serversDown(brokersP, 1) == false)
+    pP->downSince = 0;
+  else if (pP->downSince == 0)
+    pP->downSince = nowMs;
+  else if ((nowMs - pP->downSince >= 500) && serversDown(brokersP, 2))
+    __atomic_store_n(&pP->down, true, __ATOMIC_RELEASE);
+
+  corAllocBufferReset(&ka, false);
+
+  return 0;                                           // 0: librdkafka frees the JSON
 }
 
 
@@ -244,6 +305,7 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
     { "linger.ms",                            "0"           },   // a notification does not wait for the next one
     { "message.timeout.ms",                   "10000"       },
     { "socket.keepalive.enable",              "true"        },
+    { "statistics.interval.ms",               "250"         },   // onStats: are the servers down
     { "enable.sparse.connections",            "false"       },   // every server at once, not one at a time: a dead one in the list costs nothing
     { "security.protocol",                    sP->protocol  },
     { "sasl.mechanisms",                      sP->mechanism },
@@ -261,9 +323,17 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
     }
   }
 
+  //
+  // With all servers down, librdkafka 2.16.0 starts over with the list again and again, without a pause: more than a core. No
+  // need for it: a producer that fails is dropped, and the next one starts with the list. An older version (2.3.0) does not
+  // know the setting - and does not do it
+  //
+  rd_kafka_conf_set(confP, "metadata.recovery.strategy", "none", NULL, 0);
+
   rd_kafka_conf_set_dr_msg_cb(confP, onDelivery);
   rd_kafka_conf_set_log_cb(confP, onLog);
   rd_kafka_conf_set_error_cb(confP, onError);
+  rd_kafka_conf_set_stats_cb(confP, onStats);
 
   Producer* pP = (Producer*) calloc(1, sizeof(Producer));
 
@@ -273,13 +343,6 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
     free(pP);
     rd_kafka_conf_destroy(confP);
     return NULL;
-  }
-
-  pP->servers = 1;
-  for (const char* cP = sP->servers; *cP != 0; cP++)
-  {
-    if (*cP == ',')
-      pP->servers += 1;
   }
 
   rd_kafka_conf_set_opaque(confP, pP);
@@ -388,6 +451,8 @@ static void producerGive(Producer* pP, rd_kafka_resp_err_t err, char* error, int
 
   if ((noServer == true) && (pP->error[0] != 0))
     snprintf(error, errorSize, "%s", pP->error);
+  else if ((err == RD_KAFKA_RESP_ERR__PURGE_QUEUE) || (err == RD_KAFKA_RESP_ERR__PURGE_INFLIGHT))
+    snprintf(error, errorSize, "no server can be used: it closes the connection before Kafka's handshake is done (is Kafka-Security-Protocol the server's?)");
   else
     snprintf(error, errorSize, "%s", rd_kafka_err2str(err));
 
