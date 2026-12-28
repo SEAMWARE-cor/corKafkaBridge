@@ -68,8 +68,9 @@ typedef struct Settings
 // Producer - a librdkafka producer and the thread that serves its delivery reports
 //
 // One that has delivered rides out an outage: its messages are tried again until message.timeout.ms. One that never
-// has fails its messages as soon as every server has been tried (down) - a server that is not there, or refuses the
-// credentials, holds up no other notification. A producer that failed is dropped: the next notification makes a new one.
+// has fails its messages when no server of its list can be used (down, see onError) - about a second, so a server that is
+// not there, or refuses the credentials, does not hold up the other notifications for long. A producer that failed is
+// dropped: the next notification makes a new one.
 //
 typedef struct Producer
 {
@@ -79,6 +80,8 @@ typedef struct Producer
   pthread_t         thread;
   bool              stop;     // atomic
   bool              delivered; // atomic: a message of it has been acknowledged
+  int               servers;  // how many the list has
+  long long         downSince; // ms: when all of them were down for the first time (onError only)
   bool              down;     // atomic: every server tried, none usable
   bool              dropped;  // out of the list: the last user closes it (producerMutex)
   char              error[256]; // librdkafka's last error but "all brokers down" (producerMutex)
@@ -147,7 +150,13 @@ static void onLog(const rd_kafka_t* rk, int level, const char* facility, const c
 // -----------------------------------------------------------------------------
 //
 // onError - the state of the connections, on the producer's thread. Why a server is not usable (no connection, the
-// credentials or the certificate refused) comes first, one error per server; then, that all of them are down
+// credentials or the certificate refused) comes first, one error per server; then, that all of them are down - never while
+// one of them is connecting, and again after each new attempt.
+//
+// "All" are those librdkafka knows of so far: it takes the servers of the list one by one, and the first ones may have
+// failed before it has the last ("1/1 brokers are down"). And a host may have more addresses than the one just tried: the
+// next attempts take the others. So the producer is down when ALL of the list are, and still are half a second later.
+// (An older librdkafka - 2.3.0 - says it once only: the message is then tried until message.timeout.ms.)
 //
 static void onError(rd_kafka_t* rk, int err, const char* reason, void* opaque)
 {
@@ -157,7 +166,21 @@ static void onError(rd_kafka_t* rk, int err, const char* reason, void* opaque)
 
   if (err == RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN)
   {
-    __atomic_store_n(&pP->down, true, __ATOMIC_RELEASE);
+    int             known = 0;
+    struct timespec now;
+
+    if ((sscanf(reason, "%*d/%d", &known) != 1) || (known < pP->servers))
+      return;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    long long nowMs = now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+
+    if (pP->downSince == 0)
+      pP->downSince = nowMs;
+    else if (nowMs - pP->downSince >= 500)
+      __atomic_store_n(&pP->down, true, __ATOMIC_RELEASE);
+
     return;
   }
 
@@ -250,6 +273,13 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
     free(pP);
     rd_kafka_conf_destroy(confP);
     return NULL;
+  }
+
+  pP->servers = 1;
+  for (const char* cP = sP->servers; *cP != 0; cP++)
+  {
+    if (*cP == ',')
+      pP->servers += 1;
   }
 
   rd_kafka_conf_set_opaque(confP, pP);
