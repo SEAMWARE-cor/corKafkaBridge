@@ -67,6 +67,10 @@ typedef struct Settings
 //
 // Producer - a librdkafka producer and the thread that serves its delivery reports
 //
+// One that has delivered rides out an outage: its messages are tried again until message.timeout.ms. One that never
+// has fails its messages as soon as every server has been tried (down) - a server that is not there, or refuses the
+// credentials, holds up no other notification. A producer that failed is dropped: the next notification makes a new one.
+//
 typedef struct Producer
 {
   struct Producer*  next;
@@ -74,6 +78,10 @@ typedef struct Producer
   rd_kafka_t*       rk;
   pthread_t         thread;
   bool              stop;     // atomic
+  bool              delivered; // atomic: a message of it has been acknowledged
+  bool              down;     // atomic: every server tried, none usable
+  bool              dropped;  // out of the list: the last user closes it (producerMutex)
+  char              error[256]; // librdkafka's last error but "all brokers down" (producerMutex)
   int               users;    // notifications on it now (producerMutex)
   time_t            usedAt;   // the last one (producerMutex)
 } Producer;
@@ -106,7 +114,12 @@ static void onDelivery(rd_kafka_t* rk, const rd_kafka_message_t* messageP, void*
   Delivery* deliveryP = (Delivery*) messageP->_private;
 
   (void) rk;
-  (void) opaque;
+
+  if (messageP->err == RD_KAFKA_RESP_ERR_NO_ERROR)
+  {
+    __atomic_store_n(&((Producer*) opaque)->delivered, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&((Producer*) opaque)->down, false, __ATOMIC_RELEASE);
+  }
 
   pthread_mutex_lock(&deliveryP->mutex);
   deliveryP->err  = messageP->err;
@@ -133,14 +146,44 @@ static void onLog(const rd_kafka_t* rk, int level, const char* facility, const c
 
 // -----------------------------------------------------------------------------
 //
-// producerServe - the producer's thread: its delivery reports
+// onError - the state of the connections, on the producer's thread. Why a server is not usable (no connection, the
+// credentials or the certificate refused) comes first, one error per server; then, that all of them are down
+//
+static void onError(rd_kafka_t* rk, int err, const char* reason, void* opaque)
+{
+  Producer* pP = (Producer*) opaque;
+
+  (void) rk;
+
+  if (err == RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN)
+  {
+    __atomic_store_n(&pP->down, true, __ATOMIC_RELEASE);
+    return;
+  }
+
+  pthread_mutex_lock(&producerMutex);
+  snprintf(pP->error, sizeof(pP->error), "%s", reason);
+  pthread_mutex_unlock(&producerMutex);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// producerServe - the producer's thread: its delivery reports, and the messages of one that is down before it has ever
+//                 delivered, failed (purged: each gets its report)
 //
 static void* producerServe(void* arg)
 {
   Producer* pP = (Producer*) arg;
 
   while (__atomic_load_n(&pP->stop, __ATOMIC_ACQUIRE) == false)
+  {
     rd_kafka_poll(pP->rk, 100);
+
+    if (__atomic_load_n(&pP->down, __ATOMIC_ACQUIRE) && (__atomic_load_n(&pP->delivered, __ATOMIC_ACQUIRE) == false))
+      rd_kafka_purge(pP->rk, RD_KAFKA_PURGE_F_QUEUE | RD_KAFKA_PURGE_F_INFLIGHT);
+  }
 
   return NULL;
 }
@@ -178,6 +221,7 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
     { "linger.ms",                            "0"           },   // a notification does not wait for the next one
     { "message.timeout.ms",                   "10000"       },
     { "socket.keepalive.enable",              "true"        },
+    { "enable.sparse.connections",            "false"       },   // every server at once, not one at a time: a dead one in the list costs nothing
     { "security.protocol",                    sP->protocol  },
     { "sasl.mechanisms",                      sP->mechanism },
     { "sasl.username",                        sP->user      },
@@ -196,6 +240,7 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
 
   rd_kafka_conf_set_dr_msg_cb(confP, onDelivery);
   rd_kafka_conf_set_log_cb(confP, onLog);
+  rd_kafka_conf_set_error_cb(confP, onError);
 
   Producer* pP = (Producer*) calloc(1, sizeof(Producer));
 
@@ -207,6 +252,7 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
     return NULL;
   }
 
+  rd_kafka_conf_set_opaque(confP, pP);
   pP->rk = rd_kafka_new(RD_KAFKA_PRODUCER, confP, why, whySize);     // the configuration is the producer's now
 
   if (pP->rk == NULL)
@@ -301,12 +347,40 @@ static Producer* producerTake(const Settings* sP, char* why, int whySize)
   return pP;
 }
 
-static void producerGive(Producer* pP)
+//
+// producerGive - the notification is done; error: room for why, when it failed
+//
+static void producerGive(Producer* pP, rd_kafka_resp_err_t err, char* error, int errorSize)
 {
+  bool noServer = (err == RD_KAFKA_RESP_ERR__MSG_TIMED_OUT) || (err == RD_KAFKA_RESP_ERR__PURGE_QUEUE) || (err == RD_KAFKA_RESP_ERR__PURGE_INFLIGHT);
+
   pthread_mutex_lock(&producerMutex);
+
+  if ((noServer == true) && (pP->error[0] != 0))
+    snprintf(error, errorSize, "%s", pP->error);
+  else
+    snprintf(error, errorSize, "%s", rd_kafka_err2str(err));
+
+  if ((noServer == true) && (pP->dropped == false))
+  {
+    Producer** pPP = &producers;
+
+    while (*pPP != pP)
+      pPP = &(*pPP)->next;
+
+    *pPP        = pP->next;
+    pP->dropped = true;
+  }
+
   pP->users  -= 1;
   pP->usedAt  = time(NULL);
+
+  bool close = (pP->dropped == true) && (pP->users == 0);
+
   pthread_mutex_unlock(&producerMutex);
+
+  if (close == true)
+    producerClose(pP);
 }
 
 
@@ -469,12 +543,12 @@ static int kafkaNotifyMessage(const BridgeMessage* messageP)
   {
     rd_kafka_resp_err_t err = publish(pP, topic, messageP, headersBuild((headers != NULL) ? corJsonParse(&cj, headers) : NULL));
 
-    producerGive(pP);
+    producerGive(pP, err, why, sizeof(why));
 
     if (err == RD_KAFKA_RESP_ERR_NO_ERROR)
       r = BRIDGE_OK;
     else
-      COR_W("kafka: a notification to topic '%s' of %s failed: %s", topic, servers, rd_kafka_err2str(err));
+      COR_W("kafka: a notification to topic '%s' of %s failed: %s", topic, servers, why);
   }
 
   corAllocBufferReset(&ka, false);
