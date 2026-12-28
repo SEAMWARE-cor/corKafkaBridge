@@ -90,6 +90,9 @@ typedef struct Producer
 
 static Producer*       producers     = NULL;
 static pthread_mutex_t producerMutex = PTHREAD_MUTEX_INITIALIZER;
+static int             notifying     = 0;             // notifications on their way (producerMutex)
+static bool            closing       = false;         // the broker is stopping: no more of them (producerMutex)
+static pthread_cond_t  lastOneDone   = PTHREAD_COND_INITIALIZER;
 
 
 
@@ -340,7 +343,7 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
   if ((pP == NULL) || ((pP->key = strdup(key)) == NULL))
   {
     snprintf(why, whySize, "out of memory");
-    free(pP);
+    if (pP != NULL) free(pP);
     rd_kafka_conf_destroy(confP);
     return NULL;
   }
@@ -374,7 +377,8 @@ static Producer* producerCreate(const char* key, const Settings* sP, char* why, 
 //
 // producerTake - the producer for these settings, made if there is none; producerGive when the notification is done
 //
-// A new one is the occasion to close those nothing has used for ten minutes.
+// A new one is the occasion to close those nothing has used for ten minutes. One with a fatal error - the idempotent
+// producer's: a gap in its sequence, say - delivers nothing any more, and is replaced.
 //
 static Producer* producerTake(const Settings* sP, char* why, int whySize)
 {
@@ -392,9 +396,31 @@ static Producer* producerTake(const Settings* sP, char* why, int whySize)
 
   pthread_mutex_lock(&producerMutex);
 
-  Producer* pP = producers;
-  while ((pP != NULL) && (strcmp(pP->key, key) != 0))
-    pP = pP->next;
+  if (closing == true)
+  {
+    pthread_mutex_unlock(&producerMutex);
+    snprintf(why, whySize, "the broker is stopping");
+    return NULL;
+  }
+
+  Producer** foundPP = &producers;
+  while ((*foundPP != NULL) && (strcmp((*foundPP)->key, key) != 0))
+    foundPP = &(*foundPP)->next;
+
+  Producer* pP = *foundPP;
+
+  if ((pP != NULL) && (rd_kafka_fatal_error(pP->rk, NULL, 0) != RD_KAFKA_RESP_ERR_NO_ERROR))
+  {
+    *foundPP    = pP->next;
+    pP->dropped = true;                               // the last notification on it closes it ...
+
+    if (pP->users == 0)                               // ... or we do
+    {
+      pP->next = idle;
+      idle     = pP;
+    }
+    pP = NULL;
+  }
 
   if (pP == NULL)
   {
@@ -425,6 +451,7 @@ static Producer* producerTake(const Settings* sP, char* why, int whySize)
   {
     pP->users  += 1;
     pP->usedAt  = now;
+    notifying  += 1;
   }
 
   pthread_mutex_unlock(&producerMutex);
@@ -449,7 +476,7 @@ static void producerGive(Producer* pP, rd_kafka_resp_err_t err, char* error, int
 
   pthread_mutex_lock(&producerMutex);
 
-  if ((noServer == true) && (pP->error[0] != 0))
+  if (((noServer == true) || (err == RD_KAFKA_RESP_ERR__FATAL)) && (pP->error[0] != 0))
     snprintf(error, errorSize, "%s", pP->error);
   else if ((err == RD_KAFKA_RESP_ERR__PURGE_QUEUE) || (err == RD_KAFKA_RESP_ERR__PURGE_INFLIGHT))
     snprintf(error, errorSize, "no server can be used: it closes the connection before Kafka's handshake is done (is Kafka-Security-Protocol the server's?)");
@@ -476,6 +503,12 @@ static void producerGive(Producer* pP, rd_kafka_resp_err_t err, char* error, int
 
   if (close == true)
     producerClose(pP);
+
+  pthread_mutex_lock(&producerMutex);
+  notifying -= 1;
+  if (notifying == 0)
+    pthread_cond_signal(&lastOneDone);
+  pthread_mutex_unlock(&producerMutex);
 }
 
 
@@ -604,7 +637,14 @@ static int kafkaNotifyMessage(const BridgeMessage* messageP)
     return BRIDGE_BAD_INPUT;
 
   char* servers = strdup(&messageP->url[8]);
-  char* topic   = (servers != NULL) ? strchr(servers, '/') : NULL;
+
+  if (servers == NULL)
+  {
+    COR_E("kafka: out of memory");
+    return BRIDGE_ERR;
+  }
+
+  char* topic = strchr(servers, '/');
 
   if ((topic == NULL) || (topic == servers) || (topic[1] == 0))
   {
@@ -628,15 +668,26 @@ static int kafkaNotifyMessage(const BridgeMessage* messageP)
   char      why[512];
   int       r = BRIDGE_ERR;
 
-  infoSettings((info != NULL) ? corJsonParse(&cj, info) : NULL, &settings);
+  CorNode*  infoP    = (info    != NULL) ? corJsonParse(&cj, info)    : NULL;
+  CorNode*  headersP = (headers != NULL) ? corJsonParse(&cj, headers) : NULL;
+  Producer* pP       = NULL;
 
-  Producer* pP = producerTake(&settings, why, sizeof(why));
-
-  if (pP == NULL)
-    COR_W("kafka: no producer for %s: %s", servers, why);
+  //
+  // Not sent without its credentials, or its headers: the first would fail as "refused", the second be taken for whole
+  //
+  if (((messageP->info != NULL) && (infoP == NULL)) || ((messageP->headers != NULL) && (headersP == NULL)))
+    snprintf(why, sizeof(why), "no memory for its notifierInfo and headers, or they are not JSON");
   else
   {
-    rd_kafka_resp_err_t err = publish(pP, topic, messageP, headersBuild((headers != NULL) ? corJsonParse(&cj, headers) : NULL));
+    infoSettings(infoP, &settings);
+    pP = producerTake(&settings, why, sizeof(why));
+  }
+
+  if (pP == NULL)
+    COR_W("kafka: a notification to topic '%s' of %s not sent: %s", topic, servers, why);
+  else
+  {
+    rd_kafka_resp_err_t err = publish(pP, topic, messageP, headersBuild(headersP));
 
     producerGive(pP, err, why, sizeof(why));
 
@@ -670,6 +721,7 @@ static int kafkaInit(const char* configFile, const BridgeBroker* brokerP)
     return BRIDGE_ERR;
   }
 
+  closing = false;
   return BRIDGE_OK;
 }
 
@@ -677,11 +729,18 @@ static int kafkaInit(const char* configFile, const BridgeBroker* brokerP)
 
 // -----------------------------------------------------------------------------
 //
-// kafkaClose -
+// kafkaClose - the notifications on their way finished (message.timeout.ms: 10 s at most), then the producers closed
+//
+// The broker closes its bridges before the last of its threads that notify is down: the periodic subscriptions', and
+// those of the bridges closed after this one.
 //
 static void kafkaClose(void)
 {
   pthread_mutex_lock(&producerMutex);
+  closing = true;
+  while (notifying > 0)
+    pthread_cond_wait(&lastOneDone, &producerMutex);
+
   Producer* pP = producers;
   producers = NULL;
   pthread_mutex_unlock(&producerMutex);
