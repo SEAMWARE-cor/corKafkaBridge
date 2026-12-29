@@ -1,0 +1,115 @@
+#
+# FILE            kafka_notifications.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Subscriptions with a kafka:// endpoint, and a Kafka server with a reader: librdkafka's mock cluster (tools/kafkaMock.c).
+#
+--NAME--
+Notifications over Kafka - the message, the order, the key, a dead server
+
+--TAGS--
+kafka notifications
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${KAFKA_TEST_DIR:?}"
+mkdir -p "$KAFKA_TEST_DIR"
+serverStart tanks pumps
+echo '{}' > $KAFKA_TEST_DIR/bridges.json
+brokerStart
+
+--RUN--
+echo "01. An entity created: the Notification is the message, its entity the key, and what HTTP has in headers its headers"
+echo "===================================================================================================================="
+api POST v1/subscriptions '{"id": "urn:ngsi-ld:Subscription:S1", "type": "Subscription", "entities": [{"type": "Tank"}],
+                            "notification": {"endpoint": {"uri": "kafka://'$(server)'/tanks", "accept": "application/json", "receiverInfo": [{"key": "X-Plant", "value": "north"}]}}}'
+api POST v1/entities '{"id": "urn:ngsi-ld:Tank:T1", "type": "Tank", "level": {"type": "Property", "value": 1}}'
+notificationAwait urn:ngsi-ld:Subscription:S1 timesSent 1
+messagesAwait 1
+echo
+echo
+
+
+echo "02. Three writes: three messages, in their order"
+echo "================================================"
+for level in 2 3 4; do attrPatch urn:ngsi-ld:Tank:T1 level '{"value": '$level'}'; done
+messagesAwait 4 | grep -o '"level":{[^}]*}'
+echo
+echo
+
+
+echo "03. Kafka-Key, and a dead server before the good one in the list"
+echo "================================================================"
+api POST v1/subscriptions '{"id": "urn:ngsi-ld:Subscription:S2", "type": "Subscription", "entities": [{"type": "Pump"}],
+                            "notification": {"format": "keyValues", "endpoint": {"uri": "kafka://127.0.0.1:1,'$(server)'/pumps", "accept": "application/json",
+                                                                                 "notifierInfo": [{"key": "Kafka-Key", "value": "line-7"}]}}}'
+api POST v1/entities '{"id": "urn:ngsi-ld:Pump:P1", "type": "Pump", "on": {"type": "Property", "value": true}}'
+notificationAwait urn:ngsi-ld:Subscription:S2 timesSent 1
+messagesAwait 5 | grep -A1 'topic: pumps'
+echo
+echo
+
+
+echo "04. No server there: the notification has failed, the others are delivered all the same"
+echo "======================================================================================="
+api POST v1/subscriptions '{"id": "urn:ngsi-ld:Subscription:S3", "type": "Subscription", "entities": [{"type": "Tank"}],
+                            "notification": {"endpoint": {"uri": "kafka://127.0.0.1:1/tanks", "accept": "application/json"}}}'
+attrPatch urn:ngsi-ld:Tank:T1 level '{"value": 5}'
+notificationAwait urn:ngsi-ld:Subscription:S3 timesFailed 1
+notificationAwait urn:ngsi-ld:Subscription:S1 timesSent 5
+messagesAwait 6 | grep -c '"value":5'
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+
+--EXPECT--
+01. An entity created: the Notification is the message, its entity the key, and what HTTP has in headers its headers
+====================================================================================================================
+201
+201
+ok timesSent=1 timesFailed=0
+topic: tanks
+key: urn:ngsi-ld:Tank:T1
+header: Content-Type: application/json
+header: Link: <https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld>; rel="http://www.w3.org/ns/json-ld#context"; type="application/ld+json"
+header: X-Plant: north
+value: {"id":"N","type":"Notification","subscriptionId":"urn:ngsi-ld:Subscription:S1","notifiedAt":"T","data":[{"id":"urn:ngsi-ld:Tank:T1","type":"Tank","level":{"type":"Property","value":1}}]}
+
+
+
+02. Three writes: three messages, in their order
+================================================
+204
+204
+204
+"level":{"type":"Property","value":1}
+"level":{"type":"Property","value":2}
+"level":{"type":"Property","value":3}
+"level":{"type":"Property","value":4}
+
+
+03. Kafka-Key, and a dead server before the good one in the list
+================================================================
+201
+201
+ok timesSent=1 timesFailed=0
+topic: pumps
+key: line-7
+
+
+04. No server there: the notification has failed, the others are delivered all the same
+=======================================================================================
+201
+204
+failed timesSent=1 timesFailed=1
+ok timesSent=5 timesFailed=0
+1
+
+
